@@ -19,6 +19,11 @@ interface TranscriptionResult {
     processed_audio_path?: string;
 }
 
+const parseSpeakerCount = (value: string): number | null => {
+    const n = parseInt(value, 10);
+    return n > 0 ? n : null;
+};
+
 type TranscriptionStatus = 'idle' | 'running' | 'completed' | 'error' | 'cancelled';
 
 interface TranscriptionViewProps {
@@ -34,6 +39,9 @@ export default function TranscriptionView({ onTranscriptionComplete, onTranscrip
     const [model, setModel] = useState('large-v3');
     const [diarize, setDiarize] = useState(true);
     const [normalizeAudio, setNormalizeAudio] = useState(true);
+    const [minSpeakers, setMinSpeakers] = useState('');
+    const [maxSpeakers, setMaxSpeakers] = useState('');
+    const [vocabulary, setVocabulary] = useState('');
     const [outputDir, setOutputDir] = useState('');
     const [status, setStatus] = useState<TranscriptionStatus>('idle');
     const [outputLines, setOutputLines] = useState<OutputLine[]>([]);
@@ -68,6 +76,7 @@ export default function TranscriptionView({ onTranscriptionComplete, onTranscrip
         { value: 'medium', label: 'medium (769M)' },
         { value: 'large-v2', label: 'large-v2 (1.5G)' },
         { value: 'large-v3', label: 'large-v3 (1.5G)' },
+        { value: 'large-v3-turbo', label: 'large-v3-turbo (809M, ~6x faster)' },
     ];
 
     useEffect(() => {
@@ -77,6 +86,7 @@ export default function TranscriptionView({ onTranscriptionComplete, onTranscrip
             setModel(cfg.defaultModel);
             setDiarize(cfg.diarize);
             setNormalizeAudio(cfg.normalizeAudio !== undefined ? cfg.normalizeAudio : true);
+            setVocabulary(cfg.vocabulary);
         });
     }, []);
 
@@ -108,8 +118,8 @@ export default function TranscriptionView({ onTranscriptionComplete, onTranscrip
                     type = 'warning';
                 }
             } else {
-                // stdout: check for progress bars
-                if (/^\s*\d+%\|.*\|/.test(rawLine)) {
+                // stdout: progress bars and diarization progress from the runner script
+                if (/^\s*\d+%\|.*\|/.test(rawLine) || rawLine.startsWith('Diarization progress:')) {
                     type = 'progress';
                 }
             }
@@ -229,6 +239,11 @@ export default function TranscriptionView({ onTranscriptionComplete, onTranscrip
                     ffmpeg_path: freshConfig?.ffmpegPath || null,
                     conda_path: freshConfig?.condaPath || null,
                     conda_env: freshConfig?.condaEnv || 'base',
+                    min_speakers: parseSpeakerCount(minSpeakers),
+                    max_speakers: parseSpeakerCount(maxSpeakers),
+                    hotwords: vocabulary.trim() || null,
+                    vad_method: freshConfig?.vadMethod || null,
+                    repetition_penalty: freshConfig?.repetitionPenalty ?? null,
                 },
             });
 
@@ -298,7 +313,7 @@ export default function TranscriptionView({ onTranscriptionComplete, onTranscrip
             setStatus('error');
             setOutputLines((prev) => [...prev, { line: `✗ ${err}`, stream: 'error' }]);
         }
-    }, [audioPath, language, model, diarize, normalizeAudio, outputDir, beepOnComplete, onTranscriptionComplete, onTranscriptionStart]);
+    }, [audioPath, language, model, diarize, normalizeAudio, minSpeakers, maxSpeakers, vocabulary, outputDir, beepOnComplete, onTranscriptionComplete, onTranscriptionStart]);
 
     const cancelTranscription = useCallback(async () => {
         try {
@@ -429,6 +444,48 @@ export default function TranscriptionView({ onTranscriptionComplete, onTranscrip
                             <div className={`toggle ${diarize ? 'active' : ''}`} />
                             <span className="toggle-label">Diarization (speaker recognition)</span>
                         </div>
+                    </div>
+
+                    {diarize && (
+                        <div className="form-row">
+                            <div className="form-group">
+                                <label className="form-label">Min speakers</label>
+                                <input
+                                    className="form-input"
+                                    type="number"
+                                    min="1"
+                                    placeholder="Auto"
+                                    value={minSpeakers}
+                                    onChange={(e) => setMinSpeakers(e.target.value)}
+                                />
+                            </div>
+                            <div className="form-group">
+                                <label className="form-label">Max speakers</label>
+                                <input
+                                    className="form-input"
+                                    type="number"
+                                    min="1"
+                                    placeholder="Auto"
+                                    value={maxSpeakers}
+                                    onChange={(e) => setMaxSpeakers(e.target.value)}
+                                />
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Vocabulary hints */}
+                    <div className="form-group">
+                        <label className="form-label">Vocabulary (names, jargon, acronyms)</label>
+                        <textarea
+                            className="form-textarea"
+                            rows={2}
+                            placeholder="e.g. Skalczyński, SpliceBytes, Kubernetes, RODO"
+                            value={vocabulary}
+                            onChange={(e) => {
+                                setVocabulary(e.target.value);
+                                updateStoreConfig({ vocabulary: e.target.value });
+                            }}
+                        />
                     </div>
 
                     {/* Normalize audio toggle */}

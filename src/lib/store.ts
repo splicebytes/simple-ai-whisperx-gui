@@ -12,6 +12,9 @@ export interface AppConfig {
   defaultModel: string;
   diarize: boolean;
   normalizeAudio: boolean;
+  vocabulary: string;
+  vadMethod: string;
+  repetitionPenalty: number;
   autoSaveFiles: boolean;
   lastOutputDir: string;
   // LLM
@@ -21,6 +24,7 @@ export interface AppConfig {
   llmModel: string;
   selectedPromptId: string;
   llmTimeout: number;
+  llmMaxContext: number;
 }
 
 export interface PromptTemplate {
@@ -42,6 +46,9 @@ const DEFAULT_CONFIG: AppConfig = {
   defaultModel: 'large-v3',
   diarize: true,
   normalizeAudio: true,
+  vocabulary: '',
+  vadMethod: 'silero',
+  repetitionPenalty: 1.1,
   autoSaveFiles: false,
   lastOutputDir: '',
   llmEnabled: false,
@@ -50,6 +57,7 @@ const DEFAULT_CONFIG: AppConfig = {
   llmModel: '',
   selectedPromptId: 'situational-joke',
   llmTimeout: 3600,
+  llmMaxContext: 32768,
 };
 
 const DEFAULT_PROMPTS: PromptTemplate[] = [

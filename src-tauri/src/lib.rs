@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{path::BaseDirectory, AppHandle, Emitter, Manager};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -24,6 +24,30 @@ pub struct TranscriptionRequest {
     pub ffmpeg_path: Option<String>,
     pub conda_path: Option<String>,
     pub conda_env: Option<String>,
+    pub min_speakers: Option<u32>,
+    pub max_speakers: Option<u32>,
+    pub hotwords: Option<String>,
+    pub vad_method: Option<String>,
+    pub repetition_penalty: Option<f32>,
+}
+
+/// Python interpreter of the environment a `whisperx` executable was installed into:
+/// `Scripts/python.exe` in a venv, the env root in conda (`<env>/python.exe`), `bin/python` on Unix.
+fn find_env_python(whisperx_cmd: &str) -> Option<PathBuf> {
+    let exe = PathBuf::from(whisperx_cmd);
+    let dir = exe.parent()?;
+    let name = if cfg!(target_os = "windows") {
+        "python.exe"
+    } else {
+        "python"
+    };
+    [
+        Some(dir.join(name)),
+        dir.parent().map(|root| root.join(name)),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.exists())
 }
 
 /// Auto-detect conda installation path on the system
@@ -77,6 +101,8 @@ pub struct LlmRequest {
     pub prompt: String,
     pub transcription_text: String,
     pub timeout: Option<u64>,
+    pub provider: Option<String>,
+    pub max_context: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -461,8 +487,32 @@ async fn run_whisperx(
         }
     }
 
-    // Build whisperx command with the resolved path
-    let mut cmd = Command::new(&resolved_cmd);
+    // Prefer the bundled runner script, run with the WhisperX environment's own Python: it exposes
+    // decoding options the CLI lacks (repetition_penalty) and keeps the HF token off the command line.
+    // Fall back to the plain CLI when the interpreter can't be located.
+    let runner = app
+        .path()
+        .resolve("resources/whisperx_runner.py", BaseDirectory::Resource)
+        .ok()
+        .filter(|p| p.exists());
+    let env_python = find_env_python(&resolved_cmd);
+    let use_runner = runner.is_some() && env_python.is_some();
+
+    let mut cmd = match (&runner, &env_python) {
+        (Some(runner), Some(python)) => {
+            let _ = app.emit(
+                "whisperx-output",
+                ProcessOutput {
+                    line: format!("ℹ Runner: {} {}", python.display(), runner.display()),
+                    stream: "info".to_string(),
+                },
+            );
+            let mut c = Command::new(python);
+            c.arg(runner);
+            c
+        }
+        _ => Command::new(&resolved_cmd),
+    };
     cmd.arg(&audio_path)
         .arg("--model")
         .arg(&request.model)
@@ -475,10 +525,46 @@ async fn run_whisperx(
         .arg("--output_dir")
         .arg(output_dir.to_string_lossy().to_string());
 
+    if let Some(vad) = request.vad_method.as_deref().filter(|v| !v.is_empty()) {
+        cmd.arg("--vad_method").arg(vad);
+    }
+
     if request.diarize {
-        cmd.arg("--diarize")
-            .arg("--hf_token")
-            .arg(&request.hf_token);
+        cmd.arg("--diarize");
+        if use_runner {
+            if !request.hf_token.is_empty() {
+                cmd.env("HF_TOKEN", &request.hf_token);
+            }
+        } else {
+            cmd.arg("--hf_token").arg(&request.hf_token);
+        }
+        if let Some(n) = request.min_speakers {
+            cmd.arg("--min_speakers").arg(n.to_string());
+        }
+        if let Some(n) = request.max_speakers {
+            cmd.arg("--max_speakers").arg(n.to_string());
+        }
+    }
+
+    // Vocabulary hints (names, jargon, acronyms) applied to every decoding window
+    if let Some(hotwords) = request.hotwords.as_deref().map(str::trim) {
+        if !hotwords.is_empty() {
+            cmd.arg("--hotwords").arg(hotwords);
+        }
+    }
+
+    if use_runner {
+        if let Some(penalty) = request.repetition_penalty {
+            cmd.arg("--repetition_penalty").arg(penalty.to_string());
+        }
+    } else if request.repetition_penalty.is_some_and(|p| p != 1.0) {
+        let _ = app.emit(
+            "whisperx-output",
+            ProcessOutput {
+                line: "⚠ Python interpreter of the WhisperX environment not found — running the plain whisperx CLI, which ignores the repetition penalty.".to_string(),
+                stream: "warning".to_string(),
+            },
+        );
     }
 
     // Force UTF-8 encoding
@@ -571,7 +657,7 @@ async fn run_whisperx(
         .spawn()
         .map_err(|e| {
             format!(
-                "Failed to start WhisperX (cmd: '{}', exists: {}): {}. Make sure whisperx is installed and conda path is configured in Settings.",
+                "Failed to start WhisperX (cmd: '{}', exists: {}): {}. Make sure whisperx is installed, then either configure the conda path or select the full path to the whisperx executable in Settings → Paths.",
                 resolved_cmd,
                 PathBuf::from(&resolved_cmd).exists(),
                 e
@@ -590,81 +676,8 @@ async fn run_whisperx(
     let app_stdout = app.clone();
     let app_stderr = app.clone();
 
-    let stdout_handle = tokio::spawn(async move {
-        if let Some(mut stdout) = stdout {
-            let mut buf = [0; 1024];
-            let mut current_line = String::new();
-            while let Ok(n) = stdout.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let text = String::from_utf8_lossy(&buf[..n]);
-                for c in text.chars() {
-                    if c == '\n' || c == '\r' {
-                        if !current_line.is_empty() {
-                            let _ = app_stdout.emit(
-                                "whisperx-output",
-                                ProcessOutput {
-                                    line: current_line.clone(),
-                                    stream: "stdout".to_string(),
-                                },
-                            );
-                            current_line.clear();
-                        }
-                    } else {
-                        current_line.push(c);
-                    }
-                }
-            }
-            if !current_line.is_empty() {
-                let _ = app_stdout.emit(
-                    "whisperx-output",
-                    ProcessOutput {
-                        line: current_line,
-                        stream: "stdout".to_string(),
-                    },
-                );
-            }
-        }
-    });
-
-    let stderr_handle = tokio::spawn(async move {
-        if let Some(mut stderr) = stderr {
-            let mut buf = [0; 1024];
-            let mut current_line = String::new();
-            while let Ok(n) = stderr.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let text = String::from_utf8_lossy(&buf[..n]);
-                for c in text.chars() {
-                    if c == '\n' || c == '\r' {
-                        if !current_line.is_empty() {
-                            let _ = app_stderr.emit(
-                                "whisperx-output",
-                                ProcessOutput {
-                                    line: current_line.clone(),
-                                    stream: "stderr".to_string(),
-                                },
-                            );
-                            current_line.clear();
-                        }
-                    } else {
-                        current_line.push(c);
-                    }
-                }
-            }
-            if !current_line.is_empty() {
-                let _ = app_stderr.emit(
-                    "whisperx-output",
-                    ProcessOutput {
-                        line: current_line,
-                        stream: "stderr".to_string(),
-                    },
-                );
-            }
-        }
-    });
+    let stdout_handle = tokio::spawn(stream_process_lines(stdout, app_stdout, "stdout"));
+    let stderr_handle = tokio::spawn(stream_process_lines(stderr, app_stderr, "stderr"));
 
     // Wait for process to complete
     let status = child
@@ -702,6 +715,47 @@ async fn run_whisperx(
             processed_audio_path: None,
         })
     }
+}
+
+/// Forwards a child process stream to the UI line by line. `\r` also ends a line so tqdm
+/// progress updates show up live. Bytes are buffered until a full line is available so
+/// multi-byte UTF-8 characters split across reads stay intact.
+async fn stream_process_lines<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<R>,
+    app: AppHandle,
+    stream: &'static str,
+) {
+    let Some(mut reader) = reader else {
+        return;
+    };
+    let emit = |bytes: &[u8]| {
+        if !bytes.is_empty() {
+            let _ = app.emit(
+                "whisperx-output",
+                ProcessOutput {
+                    line: String::from_utf8_lossy(bytes).to_string(),
+                    stream: stream.to_string(),
+                },
+            );
+        }
+    };
+
+    let mut buf = [0u8; 4096];
+    let mut line: Vec<u8> = Vec::new();
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if b == b'\n' || b == b'\r' {
+                emit(&line);
+                line.clear();
+            } else {
+                line.push(b);
+            }
+        }
+    }
+    emit(&line);
 }
 
 #[tauri::command]
@@ -794,43 +848,148 @@ async fn fetch_llm_models(endpoint: String) -> Result<Vec<String>, String> {
     Ok(models)
 }
 
-#[tauri::command]
-async fn run_llm_summary(app: AppHandle, request: LlmRequest) -> Result<LlmResponse, String> {
-    let client = reqwest::Client::new();
+fn join_endpoint(endpoint: &str, path: &str) -> String {
+    format!("{}/{}", endpoint.trim_end_matches('/'), path)
+}
 
-    // Build the full prompt with transcription
-    let full_prompt = format!(
-        "{}\n\n---\nTranscription:\n{}",
-        request.prompt, request.transcription_text
-    );
+/// Rough token estimate. Polish and other non-English text tokenizes at ~3 chars/token,
+/// so this errs on the side of a larger context.
+fn estimate_tokens(text: &str) -> u32 {
+    (text.chars().count() / 3) as u32
+}
 
-    // Try Ollama-compatible API format
-    let body = serde_json::json!({
-        "model": request.model,
-        "messages": [
-            {
-                "role": "user",
-                "content": full_prompt
-            }
-        ],
-        "stream": true,
-        "stream_options": {
-            "include_usage": true
+/// Context window for Ollama: prompt + room for reasoning and the answer, rounded up
+/// so Ollama can reuse the loaded model between runs of similar size.
+fn ollama_num_ctx(prompt: &str, max_context: u32) -> u32 {
+    const RESPONSE_RESERVE: u32 = 8192;
+    const STEP: u32 = 4096;
+    let needed = estimate_tokens(prompt) + RESPONSE_RESERVE;
+    let rounded = needed.div_ceil(STEP) * STEP;
+    rounded.min(max_context.max(8192))
+}
+
+/// Accumulates the streamed answer and forwards it to the UI. Reasoning that arrives
+/// in a separate field (Ollama `thinking`, OpenAI-style `reasoning_content`/`reasoning`)
+/// is wrapped in `<think>` tags so it renders like models that inline their reasoning.
+struct LlmStream<'a> {
+    app: &'a AppHandle,
+    text: String,
+    in_reasoning: bool,
+}
+
+impl<'a> LlmStream<'a> {
+    fn new(app: &'a AppHandle) -> Self {
+        Self {
+            app,
+            text: String::new(),
+            in_reasoning: false,
         }
-    });
+    }
 
-    let endpoint = if request.endpoint.ends_with('/') {
-        format!("{}v1/chat/completions", request.endpoint)
-    } else {
-        format!("{}/v1/chat/completions", request.endpoint)
-    };
+    fn push(&mut self, reasoning: Option<&str>, content: Option<&str>) {
+        let mut out = String::new();
+        if let Some(r) = reasoning.filter(|r| !r.is_empty()) {
+            if !self.in_reasoning {
+                out.push_str("<think>");
+                self.in_reasoning = true;
+            }
+            out.push_str(r);
+        }
+        if let Some(c) = content.filter(|c| !c.is_empty()) {
+            if self.in_reasoning {
+                out.push_str("</think>\n\n");
+                self.in_reasoning = false;
+            }
+            out.push_str(c);
+        }
+        self.emit_chunk(out);
+    }
 
-    let response = client
-        .post(&endpoint)
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(
-            request.timeout.unwrap_or(3600),
-        ))
+    fn emit_chunk(&mut self, chunk: String) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.text.push_str(&chunk);
+        let _ = self.app.emit(
+            "llm-progress",
+            LlmProgress {
+                chunk: Some(chunk),
+                stats: None,
+                is_done: false,
+            },
+        );
+    }
+
+    fn stats(&self, stats: serde_json::Value) {
+        let _ = self.app.emit(
+            "llm-progress",
+            LlmProgress {
+                chunk: None,
+                stats: Some(stats),
+                is_done: false,
+            },
+        );
+    }
+
+    fn finish(mut self) -> String {
+        if self.in_reasoning {
+            self.emit_chunk("</think>".to_string());
+        }
+        let _ = self.app.emit(
+            "llm-progress",
+            LlmProgress {
+                chunk: None,
+                stats: None,
+                is_done: true,
+            },
+        );
+        self.text
+    }
+}
+
+/// Reads a streaming response line by line. Bytes are buffered until a full line is
+/// available so multi-byte UTF-8 characters split across network chunks stay intact.
+/// The handler returns `Ok(false)` to stop reading.
+async fn for_each_line(
+    response: reqwest::Response,
+    mut handle: impl FnMut(&str) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut stream = response.bytes_stream();
+    let mut buffer: Vec<u8> = Vec::new();
+
+    while let Some(item) = stream.next().await {
+        let bytes = item.map_err(|e| format!("Error reading stream: {}", e))?;
+        buffer.extend_from_slice(&bytes);
+
+        while let Some(idx) = buffer.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = buffer.drain(..=idx).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if !handle(line)? {
+                return Ok(());
+            }
+        }
+    }
+
+    let rest = String::from_utf8_lossy(&buffer);
+    if !rest.trim().is_empty() {
+        handle(rest.trim())?;
+    }
+    Ok(())
+}
+
+async fn send_llm_request(
+    url: &str,
+    body: &serde_json::Value,
+    timeout: u64,
+) -> Result<reqwest::Response, String> {
+    let response = reqwest::Client::new()
+        .post(url)
+        .json(body)
+        .timeout(std::time::Duration::from_secs(timeout))
         .send()
         .await
         .map_err(|e| format!("LLM request failed: {}", e))?;
@@ -840,72 +999,122 @@ async fn run_llm_summary(app: AppHandle, request: LlmRequest) -> Result<LlmRespo
         let text = response.text().await.unwrap_or_default();
         return Err(format!("LLM API error ({}): {}", status, text));
     }
+    Ok(response)
+}
 
-    let mut stream = response.bytes_stream();
-    let mut full_summary = String::new();
-    let mut buffer = String::new();
+/// Ollama's native API. Unlike its OpenAI-compatible endpoint it accepts `num_ctx`,
+/// without which long transcripts get silently truncated to the default context.
+async fn stream_ollama(
+    out: &mut LlmStream<'_>,
+    request: &LlmRequest,
+    full_prompt: &str,
+) -> Result<(), String> {
+    let num_ctx = ollama_num_ctx(full_prompt, request.max_context.unwrap_or(32768));
+    let body = serde_json::json!({
+        "model": request.model,
+        "messages": [{ "role": "user", "content": full_prompt }],
+        "stream": true,
+        "options": { "num_ctx": num_ctx }
+    });
+    let response = send_llm_request(
+        &join_endpoint(&request.endpoint, "api/chat"),
+        &body,
+        request.timeout.unwrap_or(3600),
+    )
+    .await?;
 
-    while let Some(item) = stream.next().await {
-        let chunk_bytes = item.map_err(|e| format!("Error reading stream: {}", e))?;
-        let chunk_str = String::from_utf8_lossy(&chunk_bytes);
-        buffer.push_str(&chunk_str);
-
-        // Process line by line for SSE
-        while let Some(newline_idx) = buffer.find('\n') {
-            let line = buffer[..newline_idx].trim().to_string();
-            buffer = buffer[newline_idx + 1..].to_string();
-
-            if line.is_empty() {
-                continue;
-            }
-
-            if let Some(json_str) = line.strip_prefix("data: ") {
-                if json_str == "[DONE]" {
-                    break;
-                }
-
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(json_str) {
-                    if let Some(content) = json["choices"][0]["delta"]["content"].as_str() {
-                        full_summary.push_str(content);
-                        let _ = app.emit(
-                            "llm-progress",
-                            LlmProgress {
-                                chunk: Some(content.to_string()),
-                                stats: None,
-                                is_done: false,
-                            },
-                        );
-                    }
-
-                    // Look for stats in the final chunk (OpenAI/LM Studio specific sometimes)
-                    // Ollama often puts stats in the final object of the stream.
-                    if let Some(usage) = json.get("usage") {
-                        let _ = app.emit(
-                            "llm-progress",
-                            LlmProgress {
-                                chunk: None,
-                                stats: Some(usage.clone()),
-                                is_done: false,
-                            },
-                        );
-                    }
-                }
-            }
+    for_each_line(response, |line| {
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Ok(true);
+        };
+        if let Some(err) = json["error"].as_str() {
+            return Err(format!("Ollama error: {}", err));
         }
-    }
+        out.push(
+            json["message"]["thinking"].as_str(),
+            json["message"]["content"].as_str(),
+        );
+        if json["done"].as_bool() == Some(true) {
+            let completion = json["eval_count"].as_u64().unwrap_or(0);
+            let eval_secs = json["eval_duration"].as_u64().unwrap_or(0) as f64 / 1e9;
+            let mut stats = serde_json::json!({
+                "prompt_tokens": json["prompt_eval_count"],
+                "completion_tokens": completion,
+                "num_ctx": num_ctx,
+            });
+            if eval_secs > 0.0 {
+                stats["tokens_per_second"] = serde_json::json!(completion as f64 / eval_secs);
+            }
+            out.stats(stats);
+            return Ok(false);
+        }
+        Ok(true)
+    })
+    .await
+}
 
-    let _ = app.emit(
-        "llm-progress",
-        LlmProgress {
-            chunk: None,
-            stats: None,
-            is_done: true,
-        },
+async fn stream_openai_compatible(
+    out: &mut LlmStream<'_>,
+    request: &LlmRequest,
+    full_prompt: &str,
+) -> Result<(), String> {
+    let body = serde_json::json!({
+        "model": request.model,
+        "messages": [{ "role": "user", "content": full_prompt }],
+        "stream": true,
+        "stream_options": { "include_usage": true }
+    });
+    let response = send_llm_request(
+        &join_endpoint(&request.endpoint, "v1/chat/completions"),
+        &body,
+        request.timeout.unwrap_or(3600),
+    )
+    .await?;
+
+    for_each_line(response, |line| {
+        let Some(json_str) = line.strip_prefix("data:").map(str::trim) else {
+            return Ok(true);
+        };
+        if json_str == "[DONE]" {
+            return Ok(false);
+        }
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(json_str) else {
+            return Ok(true);
+        };
+        if let Some(err) = json["error"]["message"].as_str() {
+            return Err(format!("LLM API error: {}", err));
+        }
+        let delta = &json["choices"][0]["delta"];
+        let reasoning = delta["reasoning_content"]
+            .as_str()
+            .or_else(|| delta["reasoning"].as_str());
+        out.push(reasoning, delta["content"].as_str());
+
+        if let Some(usage) = json.get("usage").filter(|u| !u.is_null()) {
+            out.stats(usage.clone());
+        }
+        Ok(true)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn run_llm_summary(app: AppHandle, request: LlmRequest) -> Result<LlmResponse, String> {
+    let full_prompt = format!(
+        "{}\n\n---\nTranscription:\n{}",
+        request.prompt, request.transcription_text
     );
 
-    Ok(LlmResponse {
-        summary: full_summary,
-    })
+    let mut out = LlmStream::new(&app);
+    let result = if request.provider.as_deref() == Some("ollama") {
+        stream_ollama(&mut out, &request, &full_prompt).await
+    } else {
+        stream_openai_compatible(&mut out, &request, &full_prompt).await
+    };
+    let summary = out.finish();
+    result?;
+
+    Ok(LlmResponse { summary })
 }
 
 #[tauri::command]
@@ -1347,4 +1556,60 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ollama_ctx_reserves_room_for_answer() {
+        assert_eq!(ollama_num_ctx("krótki tekst", 32768), 12288);
+    }
+
+    #[test]
+    fn ollama_ctx_grows_with_prompt_and_respects_cap() {
+        let hour_of_speech = "ą".repeat(150_000); // ~50k tokens
+        assert_eq!(ollama_num_ctx(&hour_of_speech, 32768), 32768);
+        assert_eq!(ollama_num_ctx(&hour_of_speech, 131072), 61440);
+    }
+
+    #[test]
+    fn finds_python_in_venv_and_conda_layouts() {
+        let root = std::env::temp_dir().join(format!("wx_env_test_{}", std::process::id()));
+        let (scripts, python) = if cfg!(target_os = "windows") {
+            ("Scripts", "python.exe")
+        } else {
+            ("bin", "python")
+        };
+        let whisperx = root.join(scripts).join("whisperx");
+        std::fs::create_dir_all(root.join(scripts)).unwrap();
+
+        assert_eq!(find_env_python(whisperx.to_str().unwrap()), None);
+
+        // conda on Windows: interpreter in the env root
+        std::fs::write(root.join(python), "").unwrap();
+        assert_eq!(
+            find_env_python(whisperx.to_str().unwrap()),
+            Some(root.join(python))
+        );
+
+        // venv: interpreter next to the whisperx executable wins
+        std::fs::write(root.join(scripts).join(python), "").unwrap();
+        assert_eq!(
+            find_env_python(whisperx.to_str().unwrap()),
+            Some(root.join(scripts).join(python))
+        );
+
+        assert_eq!(find_env_python("whisperx"), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn endpoint_join_tolerates_trailing_slash() {
+        assert_eq!(
+            join_endpoint("http://localhost:11434/", "api/chat"),
+            "http://localhost:11434/api/chat"
+        );
+    }
 }

@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `large-v3-turbo` model option.
+- Min/max speaker count for diarization.
+- Vocabulary field (names, jargon, acronyms) passed to WhisperX as hotwords.
+- Bundled WhisperX runner script, run with the WhisperX environment's own Python. It exposes a repetition penalty (default 1.1), which stops the "no, no, no, …" loops that hotwords could trigger, and passes the Hugging Face token through the environment instead of the command line. Falls back to the `whisperx` CLI when the interpreter can't be found.
+- Voice activity detection setting: Silero (new default) or Pyannote. Silero skipped less speech in far-mic meeting recordings.
+- Diarization progress is shown in the console.
+- Configurable max context window for LLM summaries, with a warning when a transcription does not fit.
+- Reasoning from models that stream it in a separate field (Ollama `thinking`, `reasoning_content` / `reasoning`) is shown in the collapsible Reasoning block.
+
+### Changed
+- Ollama summaries use the native `/api/chat` API so the context window (`num_ctx`) can be sized to the transcription instead of the small server default.
+- Diarization setup now points to `pyannote/speaker-diarization-community-1`, used by current WhisperX releases.
+- Saved summaries no longer include the model's reasoning.
+
+### Fixed
+- Non-ASCII characters (e.g. Polish diacritics) could be garbled when a multi-byte character was split across stream chunks (LLM output and the WhisperX console).
+
 ## [0.2.0] - 2026-03-13
 
 ### Added

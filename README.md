@@ -28,10 +28,11 @@ In short: if you are searching for a **WhisperX GUI**, **offline speech-to-text*
 
 ## ✨ Features
 
-- **Audio Transcription** — Transcribe audio files in multiple languages using WhisperX models (tiny → large-v3).
-- **Speaker Diarization** — Identify and label different speakers in the audio with playback preview.
+- **Audio Transcription** — Transcribe audio files in multiple languages using WhisperX models (tiny → large-v3, including the fast large-v3-turbo), with a custom vocabulary for names and jargon.
+- **Speaker Diarization** — Identify and label different speakers in the audio with playback preview. Optionally set the expected number of speakers.
+- **Loop-free, fuller transcripts** — WhisperX runs through a bundled runner script with Silero voice activity detection and a repetition penalty, which catches more quiet speech and stops Whisper from looping ("no, no, no…").
 - **Speaker Name Assignment** — Listen to voice samples and assign real names to replace SPEAKER_XX labels across all output files.
-- **LLM Summaries** — Generate summaries, meeting minutes, or action items from transcriptions using a local LLM (Ollama, LM Studio, or any OpenAI-compatible endpoint). Includes real-time streaming feedback and collapsible reasoning blocks for models like DeepSeek.
+- **LLM Summaries** — Generate summaries, meeting minutes, or action items from transcriptions using a local LLM (Ollama, LM Studio, or any OpenAI-compatible endpoint). Includes real-time streaming feedback and collapsible reasoning blocks for thinking models (DeepSeek, Qwen3, gpt-oss…). With Ollama, the context window is sized to the transcription automatically, so long recordings are not silently truncated.
 - **Customizable Prompt Templates** — Create and manage your own prompt templates for LLM summarization.
 - **Multiple Output Formats** — Results in TXT, SRT, VTT, TSV, and JSON.
 - **Auto-save or Manual Save** — Choose between automatic file saving or on-demand "Save As…".
@@ -55,8 +56,7 @@ Before using this application, you need to have the following installed:
 ### Optional
 
 - **[HuggingFace Token](https://huggingface.co/settings/tokens)** — Required for speaker diarization. You also need to accept the terms for:
-  - [pyannote/segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0)
-  - [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1)
+  - [pyannote/speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1) (older WhisperX versions use `segmentation-3.0` and `speaker-diarization-3.1` instead)
 
 - **Local LLM Server** — For transcription summarization. Supported providers:
   - [Ollama](https://ollama.ai/)
@@ -72,6 +72,15 @@ Before using this application, you need to have the following installed:
 ### From Releases (Recommended)
 
 Download the latest installer for your platform from the [Releases](https://github.com/splicebytes/simple-ai-whisperx-gui/releases) page.
+
+| System | File to download |
+|--------|------------------|
+| Windows | `Simple.AI.WhisperX.GUI_<version>_x64-setup.exe` (or the `.msi`) |
+| macOS (Apple Silicon) | `Simple.AI.WhisperX.GUI_<version>_aarch64.dmg` |
+| macOS (Intel) | `Simple.AI.WhisperX.GUI_<version>_x64.dmg` |
+| Linux | `.AppImage` (portable), `.deb` (Debian/Ubuntu) or `.rpm` (Fedora/openSUSE) |
+
+The `*.app.tar.gz` files are zipped macOS app bundles — on macOS prefer the `.dmg`.
 
 ### Build from Source
 

@@ -18,7 +18,7 @@ export default function SettingsView() {
     }, []);
 
     const updateConfig = useCallback(
-        (key: keyof AppConfig, value: string | boolean) => {
+        (key: keyof AppConfig, value: string | boolean | number) => {
             if (!config) return;
             setConfig({ ...config, [key]: value });
             setSaved(false);
@@ -41,6 +41,8 @@ export default function SettingsView() {
             defaultModel: config.defaultModel,
             diarize: config.diarize,
             normalizeAudio: config.normalizeAudio,
+            vadMethod: config.vadMethod,
+            repetitionPenalty: config.repetitionPenalty,
         });
         setSaved(true);
         setTimeout(() => setSaved(false), 3000);
@@ -53,6 +55,13 @@ export default function SettingsView() {
         });
         if (file) {
             updateConfig('ffmpegPath', file as string);
+        }
+    }, [updateConfig]);
+
+    const selectWhisperxPath = useCallback(async () => {
+        const file = await open({ multiple: false, title: 'Select the whisperx executable' });
+        if (file) {
+            updateConfig('whisperxCmd', file as string);
         }
     }, [updateConfig]);
 
@@ -144,26 +153,22 @@ export default function SettingsView() {
                     <div className="settings-section">
                         <div className="settings-section-title">Required model authorization</div>
                         <p className="text-sm text-secondary mb-lg">
-                            Accept the terms of use for the following models to enable diarization:
+                            Accept the terms of use for the following model to enable diarization:
                         </p>
                         <div className="flex flex-col gap-sm">
                             <button
                                 className="link-btn"
                                 onClick={() =>
-                                    openLink('https://huggingface.co/pyannote/segmentation-3.0')
+                                    openLink('https://huggingface.co/pyannote/speaker-diarization-community-1')
                                 }
                             >
-                                📋 pyannote/segmentation-3.0 ↗
-                            </button>
-                            <button
-                                className="link-btn"
-                                onClick={() =>
-                                    openLink('https://huggingface.co/pyannote/speaker-diarization-3.1')
-                                }
-                            >
-                                📋 pyannote/speaker-diarization-3.1 ↗
+                                📋 pyannote/speaker-diarization-community-1 ↗
                             </button>
                         </div>
+                        <p className="text-sm text-secondary mt-sm">
+                            Older WhisperX versions use pyannote/segmentation-3.0 and
+                            pyannote/speaker-diarization-3.1 instead.
+                        </p>
                     </div>
                 </div>
 
@@ -260,15 +265,25 @@ export default function SettingsView() {
 
                     <div className="form-group">
                         <label className="form-label">WhisperX command</label>
-                        <input
-                            className="form-input"
-                            type="text"
-                            placeholder="System default (from PATH)"
-                            value={config.whisperxCmd}
-                            onChange={(e) => updateConfig('whisperxCmd', e.target.value)}
-                        />
+                        <div className="file-input-group">
+                            <input
+                                className="form-input"
+                                type="text"
+                                placeholder="System default (from PATH)"
+                                value={config.whisperxCmd}
+                                onChange={(e) => updateConfig('whisperxCmd', e.target.value)}
+                            />
+                            <button
+                                className="btn btn-ghost btn-icon"
+                                onClick={selectWhisperxPath}
+                                title="Select file"
+                            >
+                                📂
+                            </button>
+                        </div>
                         <p className="text-xs text-muted mt-sm">
-                            Leave empty to use the global `whisperx` environment from the system. You can provide a full path to the executable.
+                            Leave empty to use the global `whisperx` from the system. For a venv or uv install, select the
+                            full path, e.g. <code>C:\whisperx-env\Scripts\whisperx.exe</code>.
                         </p>
                     </div>
                 </div>
@@ -361,6 +376,7 @@ export default function SettingsView() {
                                 <option value="medium">medium</option>
                                 <option value="large-v2">large-v2</option>
                                 <option value="large-v3">large-v3</option>
+                                <option value="large-v3-turbo">large-v3-turbo</option>
                             </select>
                         </div>
                     </div>
@@ -382,6 +398,38 @@ export default function SettingsView() {
                         >
                             <div className={`toggle ${config.normalizeAudio ? 'active' : ''}`} />
                             <span className="toggle-label">Optimize audio format for Diarization (16kHz Mono)</span>
+                        </div>
+                    </div>
+
+                    <div className="form-row">
+                        <div className="form-group">
+                            <label className="form-label">Voice activity detection</label>
+                            <select
+                                className="form-select"
+                                value={config.vadMethod}
+                                onChange={(e) => updateConfig('vadMethod', e.target.value)}
+                            >
+                                <option value="silero">Silero (recommended)</option>
+                                <option value="pyannote">Pyannote (WhisperX default)</option>
+                            </select>
+                            <p className="text-secondary" style={{ fontSize: '0.75rem', marginTop: '4px' }}>
+                                Silero skipped less speech in quiet, far-mic meeting recordings.
+                            </p>
+                        </div>
+                        <div className="form-group">
+                            <label className="form-label">Repetition penalty</label>
+                            <input
+                                className="form-input"
+                                type="number"
+                                min="1"
+                                max="2"
+                                step="0.05"
+                                value={config.repetitionPenalty}
+                                onChange={(e) => updateConfig('repetitionPenalty', parseFloat(e.target.value) || 1)}
+                            />
+                            <p className="text-secondary" style={{ fontSize: '0.75rem', marginTop: '4px' }}>
+                                Stops Whisper from looping ("no, no, no, ..."), especially with a vocabulary. 1 = off.
+                            </p>
                         </div>
                     </div>
                 </div>

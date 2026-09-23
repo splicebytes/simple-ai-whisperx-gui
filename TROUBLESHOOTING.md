@@ -25,7 +25,20 @@ Desktop GUI applications don't inherit your terminal's shell configuration (like
 
 ### Solution
 
-**Option 1: Conda Environment (Recommended)**
+**Option 0: Isolated install with uv (recommended for new setups)**
+
+[uv](https://docs.astral.sh/uv/) creates a self-contained environment with its own Python, so it does not touch any other Python or conda installation on your machine:
+
+```bash
+uv venv C:\whisperx-env --python 3.12
+uv pip install --python C:\whisperx-env whisperx --torch-backend=cu128   # or --torch-backend=auto / cpu
+```
+
+Then set **Settings → Paths → WhisperX command** to `C:\whisperx-env\Scripts\whisperx.exe`. To remove everything, delete the folder (downloaded models live in `~/.cache/huggingface`).
+
+> 💡 NVIDIA RTX 50xx (Blackwell) GPUs need a CUDA 12.8+ build of PyTorch — `--torch-backend=cu128` takes care of that.
+
+**Option 1: Conda Environment**
 
 1. **Set your Conda path in Settings → Python Environment:**
    - Click **🔍 Detect** to auto-detect your conda installation, or
@@ -75,15 +88,15 @@ which whisperx   # macOS/Linux
 
 **Symptom:** Errors mentioning incompatible Python version or syntax errors.
 
-**Solution:** WhisperX requires **Python 3.10 or 3.11**. Create a dedicated environment:
+**Solution:** Current WhisperX (3.8) requires **Python 3.10–3.13** (3.12 is tested). Create a dedicated environment:
 
 ```bash
-conda create -n whisperx python=3.11
+conda create -n whisperx python=3.12
 conda activate whisperx
 pip install whisperx
 ```
 
-> ⚠️ **Do not use Python 3.12+** — some dependencies (like `ctranslate2`) may not yet support it.
+> ⚠️ Python 3.14 is not supported yet. Older WhisperX versions need Python 3.10 or 3.11.
 
 ### Conda Not Initialized
 
@@ -176,8 +189,7 @@ Supported formats: WAV, MP3, FLAC, OGG, M4A, and most common audio formats.
 1. Create a token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)
 2. Enter the token in Settings → HuggingFace → Access token
 3. Accept the terms of use for **both** required models:
-   - [pyannote/segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0)
-   - [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1)
+   - [pyannote/speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1) (older WhisperX versions use `segmentation-3.0` and `speaker-diarization-3.1` instead)
 4. Wait a few minutes after accepting — authorization can take time to propagate
 
 ### Token Invalid or Expired
