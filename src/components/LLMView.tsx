@@ -62,6 +62,12 @@ const processThinkBlocks = (text: string) => {
     return result;
 };
 
+// Saved summaries keep only the answer, not the model's reasoning
+const stripThinkBlocks = (text: string) => text.replace(/<think>[\s\S]*?(<\/think>|$)/g, '').trim();
+
+// Same heuristic as the backend: ~3 characters per token for non-English text
+const estimateTokens = (text: string) => Math.ceil(text.length / 3);
+
 export default function LLMView({ lastResult }: LLMViewProps) {
     const [config, setConfig] = useState<AppConfig | null>(null);
     const [prompts, setPrompts] = useState<PromptTemplate[]>([]);
@@ -79,6 +85,7 @@ export default function LLMView({ lastResult }: LLMViewProps) {
     const [showModelDropdown, setShowModelDropdown] = useState(false);
     const [llmStats, setLlmStats] = useState<any | null>(null);
     const [generationTimeMs, setGenerationTimeMs] = useState<number | null>(null);
+    const [contextWarning, setContextWarning] = useState<string | null>(null);
 
     useEffect(() => {
         loadConfig().then(setConfig);
@@ -131,6 +138,7 @@ export default function LLMView({ lastResult }: LLMViewProps) {
             llmModel: config.llmModel,
             selectedPromptId: config.selectedPromptId,
             llmTimeout: config.llmTimeout,
+            llmMaxContext: config.llmMaxContext,
         });
         setSaved(true);
         setTimeout(() => setSaved(false), 3000);
@@ -219,6 +227,13 @@ export default function LLMView({ lastResult }: LLMViewProps) {
         setLlmStats(null);
         setGenerationTimeMs(null);
 
+        const estimatedTokens = estimateTokens(selectedPrompt.content + textToUse);
+        setContextWarning(
+            estimatedTokens > freshConfig.llmMaxContext
+                ? `The transcription is ~${estimatedTokens.toLocaleString()} tokens, more than the max context of ${freshConfig.llmMaxContext.toLocaleString()}. The model will only see part of it — raise the limit if your model and VRAM allow.`
+                : null
+        );
+
         const startTime = Date.now();
         let unlisten: (() => void) | null = null;
 
@@ -241,6 +256,8 @@ export default function LLMView({ lastResult }: LLMViewProps) {
                     prompt: selectedPrompt.content,
                     transcription_text: textToUse,
                     timeout: freshConfig.llmTimeout,
+                    provider: freshConfig.llmProvider,
+                    max_context: freshConfig.llmMaxContext,
                 },
             });
             setSummaryResult(result.summary);
@@ -249,7 +266,7 @@ export default function LLMView({ lastResult }: LLMViewProps) {
             if (freshConfig.autoSaveFiles && lastResult?.outputDir && lastResult?.baseName) {
                 try {
                     const savePath = `${lastResult.outputDir}/${lastResult.baseName}_summary.md`;
-                    await invoke('save_text_file', { filePath: savePath, content: result.summary });
+                    await invoke('save_text_file', { filePath: savePath, content: stripThinkBlocks(result.summary) });
                 } catch (e) {
                     console.error('Failed to auto-save summary', e);
                 }
@@ -297,7 +314,7 @@ export default function LLMView({ lastResult }: LLMViewProps) {
             });
 
             if (savePath) {
-                await invoke('save_text_file', { filePath: savePath, content: summaryResult });
+                await invoke('save_text_file', { filePath: savePath, content: stripThinkBlocks(summaryResult) });
             }
         } catch (e) {
             console.error('Failed to save file:', e);
@@ -473,6 +490,23 @@ export default function LLMView({ lastResult }: LLMViewProps) {
                                 </p>
                             </div>
 
+                            <div className="form-group">
+                                <label className="form-label">Max context window (tokens)</label>
+                                <input
+                                    className="form-input"
+                                    type="number"
+                                    min="2048"
+                                    step="1024"
+                                    placeholder="32768"
+                                    value={config.llmMaxContext}
+                                    onChange={(e) => updateConfig({ llmMaxContext: parseInt(e.target.value, 10) || 32768 })}
+                                />
+                                <p className="text-secondary" style={{ fontSize: '0.75rem', marginTop: '4px' }}>
+                                    Ollama: the context is sized to the transcription automatically, up to this limit.
+                                    LM Studio / others: set the context length when loading the model; this value is only used to warn about truncation.
+                                </p>
+                            </div>
+
                             <button className="btn btn-secondary btn-full" onClick={handleSaveSettings}>
                                 {saved ? '✓ Saved!' : '💾 Save LLM configuration'}
                             </button>
@@ -566,13 +600,21 @@ export default function LLMView({ lastResult }: LLMViewProps) {
                                 )}
                             </button>
 
+                            {contextWarning && (
+                                <div className="mt-md p-sm rounded bg-glass text-xs" style={{ color: 'var(--warning)' }}>
+                                    ⚠ {contextWarning}
+                                </div>
+                            )}
+
                             {llmStats && generationTimeMs && (
                                 <div className="mt-md p-sm rounded bg-glass text-xs flex flex-wrap gap-md opacity-80">
-                                    {llmStats.completion_tokens && generationTimeMs > 0 && (
+                                    {llmStats.tokens_per_second ? (
+                                        <span>⚡ {llmStats.tokens_per_second.toFixed(1)} tokens/s</span>
+                                    ) : llmStats.completion_tokens && generationTimeMs > 0 ? (
                                         <span>
                                             ⚡ {(llmStats.completion_tokens / (generationTimeMs / 1000)).toFixed(1)} tokens/s
                                         </span>
-                                    )}
+                                    ) : null}
                                     <span>
                                         🕒 {(generationTimeMs / 1000).toFixed(1)}s total
                                     </span>
@@ -580,6 +622,9 @@ export default function LLMView({ lastResult }: LLMViewProps) {
                                         <span>
                                             📥 {llmStats.prompt_tokens} prompt tokens
                                         </span>
+                                    )}
+                                    {llmStats.num_ctx && (
+                                        <span>🧠 {llmStats.num_ctx} ctx</span>
                                     )}
                                 </div>
                             )}
